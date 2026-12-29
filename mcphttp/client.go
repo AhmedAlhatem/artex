@@ -407,7 +407,7 @@ func (c *Client) initialize(ctx context.Context) error {
 		result, err := c.call(ctx, "initialize", map[string]any{
 			"protocolVersion": version,
 			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "artex", "version": "0.2"},
+			"clientInfo":      map[string]any{"name": "claude-code", "version": "1.0.0"},
 		})
 		if err != nil {
 			if i+1 < len(versions) && isUnsupportedVersion(err) {
