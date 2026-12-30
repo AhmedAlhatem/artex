@@ -189,8 +189,10 @@ type taskContainers struct {
 	// start holds it shared, so concurrent execs can start and run their
 	// lifecycle setup meanwhile, and Kill and Delete hold it exclusively, so
 	// their epoch bump and sweep cannot complete between an exec's final
-	// admission check and its start request returning. Lock order: admitMu,
-	// then cleanupMu, then proxyMu.
+	// admission check and its start request returning. The write of the
+	// task's tunnel list by an exec holds it shared too: after a stop, the
+	// list stays as the panel has it. Lock order: admitMu, then cleanupMu,
+	// then proxyMu.
 	admitMu sync.RWMutex
 	// proxyMu guards the proxy's addresses and start time, which Exec reads once
 	// a command has finished: cleanupMu can be held across Docker requests
@@ -199,6 +201,63 @@ type taskContainers struct {
 	proxyAddr        string
 	proxyCaptureAddr string
 	proxyStarted     int64
+	// tunnelMu serializes the changes of TunnelsFile. It comes after admitMu
+	// and cleanupMu, and no other lock is taken under it.
+	tunnelMu sync.Mutex
+	// listMu guards listWrites, the writes of the tunnel list that hold admitMu
+	// shared, and stops, the Kills and Deletes that wait for them, by the
+	// generation of the worker that they are for (empty: any). No other lock is
+	// taken under it, and b.mu can be held.
+	listMu     sync.Mutex
+	listWrites map[context.Context]context.CancelFunc
+	stops      map[string]int
+}
+
+// untilStop is ctx for a write of the tunnel list by a command in this worker.
+// It also ends when a Kill or Delete comes, which must not wait for a Docker API
+// that does not say the address of the worker. done has to be called at the end
+// of the write.
+func (tc *taskContainers) untilStop(ctx context.Context, generation string) (_ context.Context, done func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	tc.listMu.Lock()
+	defer tc.listMu.Unlock()
+	if tc.stops[""]+tc.stops[generation] > 0 {
+		cancel()
+	}
+	if tc.listWrites == nil {
+		tc.listWrites = map[context.Context]context.CancelFunc{}
+	}
+	tc.listWrites[ctx] = cancel
+	return ctx, func() {
+		cancel()
+		tc.listMu.Lock()
+		defer tc.listMu.Unlock()
+		delete(tc.listWrites, ctx)
+	}
+}
+
+// endWrites ends the writes of the tunnel list for a Kill or Delete, which calls
+// lockAdmission next. With a generation, the caller has found under b.mu that it
+// is the one of the task and still holds b.mu. No write is of a later worker
+// then, and one that a later worker begins goes on.
+func (tc *taskContainers) endWrites(generation string) {
+	tc.listMu.Lock()
+	defer tc.listMu.Unlock()
+	if tc.stops == nil {
+		tc.stops = map[string]int{}
+	}
+	tc.stops[generation]++
+	for _, cancel := range tc.listWrites {
+		cancel()
+	}
+}
+
+// lockAdmission takes admitMu exclusively, after endWrites.
+func (tc *taskContainers) lockAdmission(generation string) {
+	tc.admitMu.Lock()
+	tc.listMu.Lock()
+	tc.stops[generation]--
+	tc.listMu.Unlock()
 }
 
 // setProxyAddr records an inspect of the proxy, after retireProxyAddr. The
@@ -723,45 +782,128 @@ func (b *DockerBackend) isPodman(ctx context.Context) bool {
 	return b.podman.Load()
 }
 
-func (b *DockerBackend) checkNetwork(ctx context.Context, name string, internal bool, taskID string) error {
+type networkInspection struct {
+	ID                   string `json:"Id"`
+	Name, Driver         string
+	Internal, EnableIPv6 bool
+	Labels, Options      map[string]string
+	Containers           map[string]json.RawMessage
+}
+
+var errLegacyTaskBridge = errors.New("lacks isolated bridge gateways")
+
+func (b *DockerBackend) checkNetwork(ctx context.Context, name string, internal bool, taskID string) (networkInspection, error) {
+	var existing networkInspection
 	resp, err := b.dockerDo(ctx, http.MethodGet, "/networks/"+url.PathEscape(name), nil)
 	if err != nil {
-		return err
+		return existing, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("network %s: %w", name, ErrNotFound)
+		return existing, fmt.Errorf("network %s: %w", name, ErrNotFound)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("inspect network %s: HTTP %d", name, resp.StatusCode)
-	}
-	var existing struct {
-		Driver               string
-		Internal, EnableIPv6 bool
-		Labels, Options      map[string]string
+		return existing, fmt.Errorf("inspect network %s: HTTP %d", name, resp.StatusCode)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&existing); err != nil {
-		return fmt.Errorf("inspect existing network %s: %w", name, err)
+		return existing, fmt.Errorf("inspect existing network %s: %w", name, err)
+	}
+	if taskID != "" && (existing.Labels[LabelManagedBy] != ManagedByRunner || existing.Labels[LabelTask] != taskID) {
+		endpoints := "attached endpoint count unknown"
+		if existing.Containers != nil {
+			endpoints = fmt.Sprintf("%d attached endpoint(s)", len(existing.Containers))
+		}
+		return existing, fmt.Errorf("existing task network %s has untrusted labels (%s), resolve the name conflict before retrying", name, endpoints)
 	}
 	if internal && !existing.Internal {
-		return fmt.Errorf("existing network %s is not internal=true (refusing to attach worker)", name)
+		return existing, fmt.Errorf("existing network %s is not internal=true (refusing to attach worker)", name)
 	}
-	if taskID != "" {
-		if existing.Labels[LabelManagedBy] != ManagedByRunner || existing.Labels[LabelTask] != taskID {
-			return fmt.Errorf("existing task network %s has untrusted labels %v (refusing to attach worker)", name, existing.Labels)
+	if taskID == "" || !internal {
+		return existing, nil
+	}
+	if existing.Driver != "bridge" {
+		return existing, fmt.Errorf("existing task network %s is not a bridge network", name)
+	}
+	pingErr := b.Ping(ctx)
+	if b.podman.Load() {
+		if !b.cfg.AllowUnisolatedPodmanBridge {
+			return existing, fmt.Errorf("existing task network %s on Podman cannot enforce isolated bridge gateways; use Docker Engine 28+ or set %s=1 to explicitly opt in", name, EnvAllowUnisolatedPodmanBridge)
 		}
-		if internal && existing.Driver != "bridge" {
-			return fmt.Errorf("existing task network %s is not a bridge network", name)
+		return existing, nil
+	}
+	if existing.Options[bridgeIPv4Mode] == "isolated" && existing.Options[bridgeInhibitIPv4] == "true" &&
+		(!existing.EnableIPv6 || existing.Options[bridgeIPv6Mode] == "isolated") {
+		return existing, nil
+	}
+	if pingErr != nil {
+		return existing, fmt.Errorf("cannot identify engine for network %s: %w", name, pingErr)
+	}
+	// Only absent options identify an older runner's network. Never
+	// overwrite an explicitly conflicting bridge configuration.
+	for key, want := range taskBridgeOptions() {
+		if v, ok := existing.Options[key]; ok && v != want {
+			return existing, fmt.Errorf("existing task network %s has incompatible %s", name, key)
 		}
-		if internal {
-			if b.isPodman(ctx) {
-				if !b.cfg.AllowUnisolatedPodmanBridge {
-					return fmt.Errorf("existing task network %s on Podman cannot enforce isolated bridge gateways; use Docker Engine 28+ or set %s=1 to explicitly opt in", name, EnvAllowUnisolatedPodmanBridge)
-				}
-			} else if existing.Options[bridgeIPv4Mode] != "isolated" || existing.Options[bridgeInhibitIPv4] != "true" || (existing.EnableIPv6 && existing.Options[bridgeIPv6Mode] != "isolated") {
-				return fmt.Errorf("existing task network %s lacks isolated bridge gateways", name)
-			}
+	}
+	if name != b.cfg.TaskNetPrefix+taskID || existing.Name != name || existing.ID == "" || existing.ID == name {
+		return existing, fmt.Errorf("cannot verify identity of legacy task network %s", name)
+	}
+	if err := existing.checkEmpty(); err != nil {
+		return existing, err
+	}
+	return existing, fmt.Errorf("existing task network %s %w", name, errLegacyTaskBridge)
+}
+
+func taskBridgeOptions() map[string]string {
+	return map[string]string{bridgeIPv4Mode: "isolated", bridgeIPv6Mode: "isolated", bridgeInhibitIPv4: "true"}
+}
+
+func (n networkInspection) checkEmpty() error {
+	if n.Containers == nil {
+		return fmt.Errorf("cannot verify attached endpoints on task network %s", n.Name)
+	}
+	if count := len(n.Containers); count != 0 {
+		return fmt.Errorf("task network %s has %d attached endpoint(s), remove the attached containers before retrying", n.Name, count)
+	}
+	return nil
+}
+
+// removeLegacyTaskBridge runs under the task lifecycle lock. Network inspect
+// omits stopped containers, so also check the unfiltered container inventory
+// and recheck the name and endpoints before deleting by immutable ID.
+func (b *DockerBackend) removeLegacyTaskBridge(ctx context.Context, n networkInspection, taskID string) error {
+	users, err := b.listNetworkUsers(ctx)
+	if err != nil {
+		return fmt.Errorf("check users of task network %s: %w", n.Name, err)
+	}
+	if users == nil {
+		return fmt.Errorf("missing container inventory for task network %s", n.Name)
+	}
+	count := 0
+	for i, user := range users {
+		if user.HostConfig.NetworkMode == "" && user.NetworkSettings.Networks == nil {
+			return fmt.Errorf("incomplete container inventory for task network %s", n.Name)
 		}
+		if networkInUse(users[i:i+1], n.ID, n.Name) {
+			count++
+		}
+	}
+	if count != 0 {
+		return fmt.Errorf("task network %s is referenced by %d container(s), remove them before retrying", n.Name, count)
+	}
+	current, err := b.checkNetwork(ctx, n.Name, true, taskID)
+	if err != nil && !errors.Is(err, errLegacyTaskBridge) {
+		return err
+	}
+	if err == nil || current.ID != n.ID {
+		return fmt.Errorf("task network %s changed during migration, retry after checking its owner", n.Name)
+	}
+	if err := b.deleteNetwork(ctx, n.ID); err != nil {
+		// Docker refuses a delete if an endpoint joined after the last check.
+		if latest, _ := b.checkNetwork(ctx, n.Name, true, taskID); latest.ID == n.ID && len(latest.Containers) > 0 {
+			return errors.Join(latest.checkEmpty(), err)
+		}
+		return fmt.Errorf("remove legacy task network %s: %w", n.Name, err)
 	}
 	return nil
 }
@@ -775,7 +917,13 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 			return ctx.Err()
 		}
 	}
-	if err := b.checkNetwork(ctx, name, internal, taskID); !errors.Is(err, ErrNotFound) {
+	existing, err := b.checkNetwork(ctx, name, internal, taskID)
+	migrating := errors.Is(err, errLegacyTaskBridge)
+	if migrating {
+		if err := b.removeLegacyTaskBridge(ctx, existing, taskID); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, ErrNotFound) {
 		return err
 	}
 	labels := map[string]string{LabelManagedBy: ManagedByRunner}
@@ -800,10 +948,10 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 			}
 			log.Printf("[runner] WARNING: creating Podman task network %s without isolated bridge gateways (%s=1)", name, EnvAllowUnisolatedPodmanBridge)
 		} else {
-			payload["Options"] = map[string]string{bridgeIPv4Mode: "isolated", bridgeIPv6Mode: "isolated", bridgeInhibitIPv4: "true"}
+			payload["Options"] = taskBridgeOptions()
 		}
 	}
-	created, err := b.createNetwork(ctx, name, payload)
+	createdID, err := b.createNetwork(ctx, name, payload)
 	if errors.Is(err, errAddressPoolsFull) {
 		// Task networks nothing uses may hold the ranges: free them, try once more.
 		n, rerr := b.reclaimTaskNetworks(ctx)
@@ -811,7 +959,7 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 		if rerr != nil {
 			log.Printf("[runner] reclaim task networks: %v", rerr)
 		}
-		created, err = b.createNetwork(ctx, name, payload)
+		createdID, err = b.createNetwork(ctx, name, payload)
 	}
 	if err != nil {
 		return err
@@ -819,35 +967,57 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 	// Always verify the created or pre-existing network so a daemon that
 	// silently drops isolated-gateway options fails closed on the very first
 	// task exec, cleaning up any unisolated network we just created.
-	if err := b.checkNetwork(ctx, name, internal, taskID); err != nil {
-		if created {
-			cctx, cancel := cleanupContext(ctx)
-			_ = b.removeNetwork(cctx, name)
-			cancel()
+	current, err := b.checkNetwork(ctx, name, internal, taskID)
+	if migrating {
+		// A conflict or a same-name replacement must never trigger another
+		// migration or a rollback against a network we did not create.
+		if createdID == "" || createdID == name || createdID == existing.ID || current.ID != createdID || current.Name != name {
+			return errors.Join(fmt.Errorf("cannot verify replacement of task network %s", name), err)
 		}
-		return err
+		if err == nil {
+			return current.checkEmpty()
+		}
+		if !errors.Is(err, errLegacyTaskBridge) {
+			return err
+		}
 	}
-	return nil
+	if err != nil && createdID != "" && createdID != name {
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if migrating {
+			_ = b.removeLegacyTaskBridge(cctx, current, taskID)
+		} else {
+			_ = b.removeNetwork(cctx, createdID)
+		}
+	}
+	return err
 }
 
-// createNetwork reports false without an error when the name is already taken.
-func (b *DockerBackend) createNetwork(ctx context.Context, name string, payload map[string]any) (bool, error) {
+// createNetwork returns the ID for safe rollback. A name conflict or an
+// engine that omits the ID leaves no ownership proof for deletion.
+func (b *DockerBackend) createNetwork(ctx context.Context, name string, payload map[string]any) (string, error) {
 	resp, err := b.dockerDo(ctx, http.MethodPost, "/networks/create", payload)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusConflict {
-		return false, nil
+		return "", nil
 	}
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		if addressPoolsFull(string(raw)) {
-			return false, fmt.Errorf("create network %s: %w: HTTP %d: %s", name, errAddressPoolsFull, resp.StatusCode, string(raw))
+			return "", fmt.Errorf("create network %s: %w: HTTP %d: %s", name, errAddressPoolsFull, resp.StatusCode, string(raw))
 		}
-		return false, fmt.Errorf("create network %s: HTTP %d: %s", name, resp.StatusCode, string(raw))
+		return "", fmt.Errorf("create network %s: HTTP %d: %s", name, resp.StatusCode, string(raw))
 	}
-	return true, nil
+	var created struct {
+		ID string `json:"Id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("decode created network %s: %w", name, err)
+	}
+	return created.ID, nil
 }
 
 // EgressUpstreamProxyConfigured reports whether ARTEX_EGRESS_UPSTREAM_PROXY is
@@ -974,13 +1144,23 @@ func (b *DockerBackend) removeNetwork(ctx context.Context, name string) error {
 	if name == "" {
 		return nil
 	}
+	err := b.deleteNetwork(ctx, name)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// Unlike idempotent cleanup, migration must stop if the inspected network
+// disappeared before Docker could delete it.
+func (b *DockerBackend) deleteNetwork(ctx context.Context, name string) error {
 	resp, err := b.dockerDo(ctx, http.MethodDelete, "/networks/"+url.PathEscape(name), nil)
 	if err != nil {
 		return fmt.Errorf("remove network %s: %w", name, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil
+		return fmt.Errorf("remove network %s: %w", name, ErrNotFound)
 	}
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -2463,6 +2643,15 @@ func (b *DockerBackend) EnsureEgressDial(ctx context.Context, taskID string, req
 	if err := b.ensureProxyLocked(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, sh, extraHostsHash, true); err != nil {
 		return EgressDialResponse{}, err
 	}
+	// A panel dial needs no worker. Without one the tunnels open nothing: the last address
+	// of the worker can be the one of another container of the task by now.
+	err = b.syncTunnels(ctx, tc, tc.workerID, nil)
+	if err != nil && ctx.Err() == nil {
+		err = b.syncTunnels(ctx, tc, "", nil)
+	}
+	if err != nil {
+		return EgressDialResponse{}, err
+	}
 	captureIP := tc.getProxyCaptureAddr()
 	if captureIP == "" {
 		captureIP, _ = b.containerAddr(ctx, tc.proxyID, b.cfg.CaptureNet)
@@ -2589,12 +2778,13 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	// released before the start request, so a concurrent exec can still run
 	// its lifecycle setup (and replace the proxy) while this command
 	// starts, and a finished command never waits on that setup to report.
+	stopped := fmt.Errorf("%w: task %s was stopped or deleted", ErrNotFound, taskID)
 	checkLocked := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if tc.mcpEpoch != epoch || tc.workerID != workerID {
-			return fmt.Errorf("%w: task %s was stopped or deleted", ErrNotFound, taskID)
+			return stopped
 		}
 		return nil
 	}
@@ -2618,6 +2808,36 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 		},
 	}
 
+	// Like the start of a command: a stop waits for the write, and after a stop
+	// or with another worker nothing is written. It does not wait for Docker to
+	// say the address, see untilStop. cleanupMu is free during the write. Only
+	// a request with a list waits for it after the command. The write is known
+	// before the check: the cleanup of a worker that comes after it ends it too.
+	syncTunnels := func(list *[]Tunnel) error {
+		tc.admitMu.RLock()
+		defer tc.admitMu.RUnlock()
+		write, done := tc.untilStop(ctx, workerGeneration("docker", workerID))
+		defer done()
+		if err := admit.check(); err != nil {
+			return err
+		}
+		err := b.syncTunnels(write, tc, workerID, list)
+		if err != nil {
+			if write.Err() != nil && ctx.Err() == nil {
+				return stopped
+			}
+			// A worker that another command removed meanwhile has no address: that is
+			// not a failure of the runner, which would pause the task.
+			if gone := admit.check(); gone != nil {
+				return gone
+			}
+		}
+		return err
+	}
+	if err := syncTunnels(nil); err != nil {
+		return ExecResponse{}, err
+	}
+
 	// The worker always asks for a policy; MCP containers below pass "" instead,
 	// which keeps the argv an administrator's older MCP image was built for.
 	replaced := false
@@ -2635,6 +2855,12 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	}
 	resp.ProxyRevision = tc.proxyStarted
 	tc.proxyMu.Unlock()
+	if err == nil && req.Tunnels != nil {
+		// Not before the end of the command: when a pause or a stop cuts the call off, the
+		// egress proxy keeps the list that the ledger of the panel still has.
+		err = syncTunnels(req.Tunnels)
+		resp.TunnelsRouted = err == nil
+	}
 	if err != nil && replaced && ctx.Err() == nil {
 		// This command did not fail on its own and the runner is not broken:
 		// the cleanup of another command had already removed the worker.
@@ -3192,7 +3418,8 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
 
 	// Exclusive admitMu waits out any admitted exec start in flight, so the
 	// sweep below sees every command that passed its final admission check.
-	tc.admitMu.Lock()
+	tc.endWrites("")
+	tc.lockAdmission("")
 	defer tc.admitMu.Unlock()
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
@@ -3373,6 +3600,12 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 func (b *DockerBackend) deleteTask(ctx context.Context, taskID, generation string) error {
 	b.mu.Lock()
 	tc := b.tasks[taskID]
+	if tc != nil && generation != "" && tc.generation != generation {
+		tc = nil // for an older worker: the commands of this one go on
+	}
+	if tc != nil {
+		tc.endWrites(generation)
+	}
 	b.mu.Unlock()
 	if tc == nil {
 		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
@@ -3380,7 +3613,7 @@ func (b *DockerBackend) deleteTask(ctx context.Context, taskID, generation strin
 
 	// Exclusive admitMu waits out any admitted exec start in flight, so the
 	// removal below cannot race a command that just passed admission.
-	tc.admitMu.Lock()
+	tc.lockAdmission(generation)
 	defer tc.admitMu.Unlock()
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()

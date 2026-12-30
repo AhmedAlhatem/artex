@@ -782,6 +782,9 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	if !ok || info.TaskID == "" {
 		return sandbox.ExecResponse{}, fmt.Errorf("%w: no task sandbox run info in context (no local fallback)", sandbox.ErrMissingSandboxContext)
 	}
+	if notifyUnavailable && bashSandboxExecMetaFrom(ctx).tunnels == nil {
+		repairPivots(ctx, info.TaskID)
+	}
 	var scopeErr error
 	info, scopeErr = CurrentSandboxRunInfo(ctx)
 	if scopeErr != nil {
@@ -808,6 +811,7 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		ScopeDomains:        info.ScopeDomains,
 		ScopeCIDRs:          info.ScopeCIDRs,
 		DenyRules:           info.DenyRules,
+		Tunnels:             meta.tunnels,
 		Capture:             capCfg,
 		WorkerMemoryProfile: sandbox.WireWorkerMemoryProfile(info.WorkerMemoryProfile),
 	}
@@ -1751,7 +1755,7 @@ func sandboxScopeDialContextDynamicScoped(label string, policyFn func(context.Co
 		proto := panelDialProtocol(label)
 		targetHostPort := net.JoinHostPort(host, strconv.Itoa(port))
 		useSandboxProxy := SandboxTaskDialEnabled()
-		pinnedIP, err := policy.ResolveAndCheck(ctx, host)
+		pinnedIP, err := policy.ResolveAndCheckPort(ctx, host, port)
 		if err != nil {
 			if useSandboxProxy && errors.Is(err, sandbox.ErrEgressDNS) {
 				if _, ctxScoped := intercept.TargetScopeFromContext(ctx); scoped && !ctxScoped {
@@ -1761,7 +1765,7 @@ func sandboxScopeDialContextDynamicScoped(label string, policyFn func(context.Co
 					policy.LogDecision(host, port, "", proto, "deny", 0)
 					return nil, gateErr
 				}
-				if !intercept.GateOn(ctx) && policy.AllowsDomain(host) {
+				if !intercept.GateOn(ctx) && policy.AllowsDomainPort(host, port) {
 					// Let artex-egress-<id> resolve using its own ARTEX_TASK_DNS /
 					// ARTEX_TASK_EXTRA_HOSTS and log the authoritative decision.
 					conn, derr := SandboxTaskDial(ctx, label, network, targetHostPort)
@@ -1775,11 +1779,7 @@ func sandboxScopeDialContextDynamicScoped(label string, policyFn func(context.Co
 			if pinnedIP.IsValid() {
 				ipStr = pinnedIP.String()
 			}
-			decision := "deny"
-			if errors.Is(err, sandbox.ErrEgressDNS) {
-				decision = sandbox.EgressDecisionResolveFailed
-			}
-			policy.LogDecision(host, port, ipStr, proto, decision, 0)
+			policy.LogDecision(host, port, ipStr, proto, sandbox.EgressDenyDecision(err), 0)
 			return nil, fmt.Errorf("sandbox %s blocked: %w", label, err)
 		}
 		pinnedAddr := net.JoinHostPort(pinnedIP.String(), strconv.Itoa(port))

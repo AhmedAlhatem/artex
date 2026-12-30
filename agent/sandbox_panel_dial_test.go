@@ -66,6 +66,81 @@ func randomHexToken(t *testing.T) string {
 	return hex.EncodeToString(b[:])
 }
 
+type trackedHijackRW struct {
+	http.ResponseWriter
+	onConn func(net.Conn)
+}
+
+func (w *trackedHijackRW) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijacking unsupported")
+	}
+	c, rw, err := hj.Hijack()
+	if err == nil && w.onConn != nil {
+		w.onConn(c)
+	}
+	return c, rw, err
+}
+
+// inProcessPanelProxy wraps one httptest.Server running sandbox.NewPanelDialProxy
+// so Close deterministically closes every hijacked tunnel and waits for all
+// proxy handlers (including their final audit log writes) to exit before
+// returning. Without draining hijacked handlers, httptest.Server.Close returns
+// while relay goroutines are still writing egress.jsonl into t.TempDir().
+type inProcessPanelProxy struct {
+	srv    *httptest.Server
+	logger *sandbox.EgressLogger
+
+	wg     sync.WaitGroup
+	mu     sync.Mutex
+	closed bool
+	conns  map[net.Conn]struct{}
+}
+
+func (p *inProcessPanelProxy) trackConn(c net.Conn) {
+	if c == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = c.Close()
+		return
+	}
+	if p.conns == nil {
+		p.conns = make(map[net.Conn]struct{})
+	}
+	p.conns[c] = struct{}{}
+	p.mu.Unlock()
+}
+
+func (p *inProcessPanelProxy) close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	conns := make([]net.Conn, 0, len(p.conns))
+	for c := range p.conns {
+		conns = append(conns, c)
+	}
+	clear(p.conns)
+	p.mu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	if p.srv != nil {
+		p.srv.CloseClientConnections()
+		p.srv.Close()
+	}
+	p.wg.Wait()
+	if p.logger != nil {
+		p.logger.Close()
+	}
+}
+
 // inProcessPanelDialBackend implements sandbox.Backend + sandbox.EgressDialRunner
 // using a real sandbox.NewPanelDialProxy writing to auditPath.
 type inProcessPanelDialBackend struct {
@@ -73,6 +148,7 @@ type inProcessPanelDialBackend struct {
 	auditPath    string
 	targetAddr   string
 	proxyResolve func(context.Context, string) ([]netip.Addr, error)
+	tunnelsPath  string
 
 	mu            sync.Mutex
 	failNext      error
@@ -81,9 +157,8 @@ type inProcessPanelDialBackend struct {
 	ensureCalls   int
 	dialedTargets []string
 	lastReq       sandbox.EgressDialRequest
-	proxySrv      *httptest.Server
+	proxy         *inProcessPanelProxy
 	proxyToken    string
-	proxyLogger   *sandbox.EgressLogger
 	proxyPolicyFP string
 }
 
@@ -97,37 +172,35 @@ func (b *inProcessPanelDialBackend) CancelExec(context.Context, string, string) 
 func (b *inProcessPanelDialBackend) Kill(context.Context, string) error               { return nil }
 func (b *inProcessPanelDialBackend) Delete(context.Context, string) error             { return nil }
 
-func (b *inProcessPanelDialBackend) closeProxyLocked() {
-	if b.proxySrv != nil {
-		b.proxySrv.Close()
-		b.proxySrv = nil
-	}
-	if b.proxyLogger != nil {
-		b.proxyLogger.Close()
-		b.proxyLogger = nil
-	}
+func (b *inProcessPanelDialBackend) detachProxyLocked() *inProcessPanelProxy {
+	old := b.proxy
+	b.proxy = nil
+	return old
 }
 
 func (b *inProcessPanelDialBackend) Close() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.closeProxyLocked()
+	old := b.detachProxyLocked()
+	b.mu.Unlock()
+	old.close()
 }
 
 func (b *inProcessPanelDialBackend) rotateToken() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.proxyPolicyFP = "" // force proxy recreation with a fresh token on next EnsureEgressDial
-	b.closeProxyLocked()
+	old := b.detachProxyLocked()
+	b.mu.Unlock()
+	old.close()
 }
 
 func (b *inProcessPanelDialBackend) EnsureEgressDial(_ context.Context, taskID string, req sandbox.EgressDialRequest) (sandbox.EgressDialResponse, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.ensureCalls++
 	b.lastReq = req
 	if b.failNext != nil {
-		return sandbox.EgressDialResponse{}, b.failNext
+		err := b.failNext
+		b.mu.Unlock()
+		return sandbox.EgressDialResponse{}, err
 	}
 	if b.overrideAddr != "" {
 		tok := b.overrideToken
@@ -138,13 +211,20 @@ func (b *inProcessPanelDialBackend) EnsureEgressDial(_ context.Context, taskID s
 			tok = randomHexToken(b.t)
 			b.proxyToken = tok
 		}
-		return sandbox.EgressDialResponse{Addr: b.overrideAddr, Token: tok}, nil
+		addr := b.overrideAddr
+		b.mu.Unlock()
+		return sandbox.EgressDialResponse{Addr: addr, Token: tok}, nil
 	}
 	fp := egressDialPolicyFingerprint(req)
-	if b.proxySrv != nil && b.proxyPolicyFP == fp && sandbox.IsValidPanelDialToken(b.proxyToken) {
-		return sandbox.EgressDialResponse{Addr: b.proxySrv.Listener.Addr().String(), Token: b.proxyToken}, nil
+	if b.proxy != nil && b.proxy.srv != nil && b.proxyPolicyFP == fp && sandbox.IsValidPanelDialToken(b.proxyToken) {
+		resp := sandbox.EgressDialResponse{Addr: b.proxy.srv.Listener.Addr().String(), Token: b.proxyToken}
+		b.mu.Unlock()
+		return resp, nil
 	}
-	b.closeProxyLocked()
+	old := b.detachProxyLocked()
+	b.mu.Unlock()
+	old.close()
+
 	logger := sandbox.NewAppendEgressLogger(taskID, b.auditPath, io.Discard)
 	pol, err := sandbox.NewEgressPolicy(taskID, req.ScopeDomains, req.ScopeCIDRs, logger)
 	if err != nil {
@@ -155,13 +235,19 @@ func (b *inProcessPanelDialBackend) EnsureEgressDial(_ context.Context, taskID s
 		logger.Close()
 		return sandbox.EgressDialResponse{}, err
 	}
+	proxy := &inProcessPanelProxy{logger: logger}
 	pol.Resolver = b.proxyResolve
+	pol.TunnelsPath = b.tunnelsPath
 	pol.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		b.mu.Lock()
 		b.dialedTargets = append(b.dialedTargets, addr)
 		b.mu.Unlock()
 		var d net.Dialer
-		return d.DialContext(ctx, network, b.targetAddr)
+		c, derr := d.DialContext(ctx, network, b.targetAddr)
+		if derr == nil {
+			proxy.trackConn(c)
+		}
+		return c, derr
 	}
 	tok := randomHexToken(b.t)
 	ep, err := sandbox.NewPanelDialProxy(pol, tok)
@@ -169,12 +255,22 @@ func (b *inProcessPanelDialBackend) EnsureEgressDial(_ context.Context, taskID s
 		logger.Close()
 		return sandbox.EgressDialResponse{}, err
 	}
-	srv := httptest.NewServer(ep)
-	b.proxySrv = srv
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy.wg.Add(1)
+		defer proxy.wg.Done()
+		ep.ServeHTTP(&trackedHijackRW{ResponseWriter: w, onConn: proxy.trackConn}, r)
+	}))
+	proxy.srv = srv
+
+	b.mu.Lock()
+	oldAfter := b.proxy
+	b.proxy = proxy
 	b.proxyToken = tok
-	b.proxyLogger = logger
 	b.proxyPolicyFP = fp
-	return sandbox.EgressDialResponse{Addr: srv.Listener.Addr().String(), Token: tok}, nil
+	addr := srv.Listener.Addr().String()
+	b.mu.Unlock()
+	oldAfter.close()
+	return sandbox.EgressDialResponse{Addr: addr, Token: tok}, nil
 }
 
 func TestPanelToolsRouteThroughPerTaskEgressProxyInRequiredMode(t *testing.T) {
@@ -249,8 +345,9 @@ func TestPanelToolsRouteThroughPerTaskEgressProxyInRequiredMode(t *testing.T) {
 	defer runnerSrv.Close()
 	client := sandbox.NewClient(runnerSrv.URL, runnerTok)
 
+	prev := CurrentSandboxExecutor()
 	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired, Runner: client})
-	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	t.Cleanup(func() { SetSandboxExecutor(prev) })
 
 	store, err := openTestTraffic(t, t.TempDir(), "127.0.0.1:0")
 	if err != nil {
@@ -503,8 +600,9 @@ func TestPanelEgressDialReconcilesScopeDenyRotatesTokenAndDefersProxyDNS(t *test
 	defer runnerSrv.Close()
 	client := sandbox.NewClient(runnerSrv.URL, runnerTok)
 
+	prev := CurrentSandboxExecutor()
 	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired, Runner: client})
-	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	t.Cleanup(func() { SetSandboxExecutor(prev) })
 
 	var denyMu sync.Mutex
 	var denyRules []sandbox.DenyRule
@@ -574,6 +672,87 @@ func TestPanelEgressDialReconcilesScopeDenyRotatesTokenAndDefersProxyDNS(t *test
 	}
 }
 
+// The tools of the panel reach an address behind a tunnel as the worker does. A listener
+// that is gone is no failure of the target, which can pause the task.
+func TestPanelToolsUseTheTunnelsOfTheTask(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "BEHIND-THE-TUNNEL")
+	}))
+	defer srv.Close()
+	unused, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unused.Close()
+	dir := t.TempDir()
+	backend := &inProcessPanelDialBackend{t: t, auditPath: filepath.Join(dir, "egress.jsonl"), targetAddr: unused.Addr().String(), tunnelsPath: filepath.Join(dir, sandbox.TunnelsFile)}
+	defer backend.Close()
+	const runnerTok = "test-runner-token-tunnel"
+	rs, err := sandbox.NewRunnerServer(runnerTok, "test", backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerSrv := httptest.NewServer(rs.Handler())
+	defer runnerSrv.Close()
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired, Runner: sandbox.NewClient(runnerSrv.URL, runnerTok)})
+	t.Cleanup(func() { SetSandboxExecutor(nil) })
+
+	rec := &fakeTransportRecorder{}
+	// The name resolves in the egress proxy only.
+	ctx := sandbox.WithResolver(t.Context(), func(context.Context, string) ([]netip.Addr, error) { return nil, errors.New("nxdomain") })
+	backend.proxyResolve = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("10.20.0.5")}, nil
+	}
+	ctx = WithSandboxRunInfo(ctx, SandboxRunInfo{TaskID: "7", ScopeDomains: []string{"files.corp.example"}, ScopeCIDRs: []string{"10.20.0.0/16:80"}})
+	ctx = WithWireRecorder(WithRunInfo(ctx, RunInfo{TaskID: 7}), rec)
+	ts := NewToolSet(nil, "worker")
+	call := func(tool actool.CoreTool, in string) string {
+		res, err := tool.Call(ctx, json.RawMessage(in), &actool.ToolContext{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Flatten()
+	}
+	raw := func() string { return call(ts.rawHTTPTool(), `{"method":"GET","url":"http://10.20.0.5/a"}`) }
+	name := func() string { return call(ts.rawHTTPTool(), `{"method":"GET","url":"http://files.corp.example/a"}`) }
+	race := func() string {
+		return call(ts.raceHTTPTool(), `{"requests":[{"method":"GET","url":"http://10.20.0.5/b"},{"method":"GET","url":"http://10.20.0.5/c"}]}`)
+	}
+	forwardTo := func(port int) {
+		// A plain port that leads to the target: here it is the one of the target itself.
+		list := fmt.Sprintf(`{"worker":"127.0.0.1","tunnels":[{"type":"forward","port":%d,"to":"10.20.0.5:80"}]}`, port)
+		if err := os.WriteFile(backend.tunnelsPath, []byte(list), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	forwardTo(srv.Listener.Addr().(*net.TCPAddr).Port)
+	for _, out := range []string{raw(), name()} {
+		if !strings.Contains(out, "BEHIND-THE-TUNNEL") {
+			t.Errorf("RawHTTP: %s", out)
+		}
+	}
+	if out := race(); strings.Count(out, `"status":200,"exchange_id"`) != 2 {
+		t.Errorf("RaceHTTP: %s", out)
+	}
+	forwardTo(unused.Addr().(*net.TCPAddr).Port)
+	for tool, out := range map[string]string{"RawHTTP": raw(), "RawHTTP by name": name(), "RaceHTTP": race()} {
+		if !strings.Contains(out, "task tunnel: the forward on port") {
+			t.Errorf("%s without a listener: %s", tool, out)
+		}
+	}
+	if len(rec.transport) != 0 {
+		t.Errorf("a missing listener counts as a failure of the target: %v", rec.transport)
+	}
+	// Without the tunnel the same address does not answer, and that counts.
+	if err := os.Remove(backend.tunnelsPath); err != nil {
+		t.Fatal(err)
+	}
+	if raw(); len(rec.transport) != 1 {
+		t.Errorf("failures of the target %v, want one", rec.transport)
+	}
+}
+
 func TestPanelToolsFailClosedWhenEgressDialFailsInRequiredMode(t *testing.T) {
 	// Target runs on 127.0.0.1 and is explicitly in panel ScopeCIDRs so a broken
 	// fallback to direct panel dial WOULD succeed!
@@ -603,6 +782,7 @@ func TestPanelToolsFailClosedWhenEgressDialFailsInRequiredMode(t *testing.T) {
 	client := sandbox.NewClient(runnerSrv.URL, runnerTok)
 
 	var unavailableCalls atomic.Int32
+	prev := CurrentSandboxExecutor()
 	SetSandboxExecutor(&SandboxExecutor{
 		Mode:   sandbox.ModeRequired,
 		Runner: client,
@@ -610,7 +790,7 @@ func TestPanelToolsFailClosedWhenEgressDialFailsInRequiredMode(t *testing.T) {
 			unavailableCalls.Add(1)
 		},
 	})
-	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	t.Cleanup(func() { SetSandboxExecutor(prev) })
 
 	ctx := WithSandboxRunInfo(context.Background(), SandboxRunInfo{
 		TaskID:       "task-fc",
@@ -670,7 +850,9 @@ func TestPanelToolsFailClosedWhenEgressDialFailsInRequiredMode(t *testing.T) {
 }
 
 func TestLocalPanelAuditLoggerWritesAllowDenyRedactsSecretsAndBoundsCache(t *testing.T) {
+	prev := CurrentSandboxExecutor()
 	SetSandboxExecutor(nil) // non-sandbox / local mode
+	t.Cleanup(func() { SetSandboxExecutor(prev) })
 	auditRoot := t.TempDir()
 	t.Setenv(sandbox.EnvAuditRoot, auditRoot)
 
@@ -779,8 +961,9 @@ func TestScopedWebFetchFailsClosedWhenTargetScopeMissingFromDialCtx(t *testing.T
 	defer runnerSrv.Close()
 	client := sandbox.NewClient(runnerSrv.URL, runnerTok)
 
+	prev := CurrentSandboxExecutor()
 	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired, Runner: client})
-	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	t.Cleanup(func() { SetSandboxExecutor(prev) })
 
 	// 1. Direct dialer built with scoped=true invoked with a context missing
 	// TargetScope MUST fail closed with TARGET_GATE_UNAVAILABLE without calling
@@ -886,8 +1069,9 @@ func TestPanelDialPreservesPinnedIPAndRefusesDNSDriftEndToEnd(t *testing.T) {
 	defer runnerSrv.Close()
 	client := sandbox.NewClient(runnerSrv.URL, runnerTok)
 
+	prev := CurrentSandboxExecutor()
 	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired, Runner: client})
-	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	t.Cleanup(func() { SetSandboxExecutor(prev) })
 
 	ctx := sandbox.WithResolver(context.Background(), panelResolve)
 	ctx = WithSandboxRunInfo(ctx, SandboxRunInfo{
