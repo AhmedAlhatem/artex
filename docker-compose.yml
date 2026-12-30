@@ -223,7 +223,9 @@ services:
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?Please set ARTEX_RUNNER_TOKEN in .env}
     ports:
       - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
+      - "100.102.121.82:8787:8787" # the tailscale-only UI access (the Sam's lane — the public = the NEVER, the Rapid7-panel lesson)
       - "127.0.0.1:8788:8788"
+      - "100.102.121.82:8788:8788"
     volumes:
       # Bind the runtime data directory (traffic index, task files, transcripts, etc.) to data/ in the project root,
       # so it is easy to inspect/back up on the host and survives container rebuilds.
